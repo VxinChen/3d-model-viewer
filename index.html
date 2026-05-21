@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>免费3D模型查看器 - 支持IFC/GLTF/GLB</title>
+    <!-- 引入Tailwind CSS（免费界面框架） -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 引入Three.js（3D渲染引擎） -->
+    <script src="https://unpkg.com/three@0.158.0/build/three.min.js"></script>
+    <script src="https://unpkg.com/three@0.158.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="https://unpkg.com/three@0.158.0/examples/js/loaders/GLTFLoader.js"></script>
+    <!-- 引入IFC.js（IFC模型解析器） -->
+    <script src="https://unpkg.com/web-ifc@0.0.46/web-ifc.js"></script>
+    <script src="https://unpkg.com/web-ifc-three@0.0.46/web-ifc-three.js"></script>
+</head>
+<body class="bg-gray-900 text-white h-screen flex flex-col overflow-hidden">
+    <!-- 顶部导航栏 -->
+    <header class="bg-gray-800 px-4 py-3 flex items-center justify-between shadow-lg">
+        <h1 class="text-xl font-bold text-blue-400">🖼️ 免费3D模型查看器</h1>
+        <div class="flex items-center gap-3">
+            <label class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded cursor-pointer transition-colors">
+                📁 上传模型
+                <input type="file" id="fileInput" accept=".ifc,.gltf,.glb" class="hidden">
+            </label>
+            <button id="resetView" class="bg-gray-700 hover:bg-gray-600 px-4 py-2 rounded transition-colors">
+                🔄 复位视角
+            </button>
+        </div>
+    </header>
+
+    <!-- 主内容区 -->
+    <main class="flex-1 flex">
+        <!-- 左侧面板 -->
+        <aside class="w-64 bg-gray-800 p-4 overflow-y-auto border-r border-gray-700">
+            <h2 class="text-lg font-semibold mb-4 text-blue-300">📋 模型信息</h2>
+            <div id="modelInfo" class="text-sm text-gray-300">
+                <p>请上传IFC、GLTF或GLB格式的3D模型</p>
+                <p class="mt-2 text-gray-500">支持的操作：</p>
+                <ul class="list-disc list-inside text-gray-500 mt-1">
+                    <li>鼠标左键拖动：旋转</li>
+                    <li>鼠标右键拖动：平移</li>
+                    <li>鼠标滚轮：缩放</li>
+                </ul>
+            </div>
+        </aside>
+
+        <!-- 3D视口 -->
+        <div id="viewerContainer" class="flex-1 relative">
+            <div id="loadingOverlay" class="absolute inset-0 bg-gray-900 bg-opacity-80 flex items-center justify-center hidden z-10">
+                <div class="text-center">
+                    <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-blue-500 mx-auto mb-4"></div>
+                    <p class="text-lg">正在加载模型...</p>
+                    <p id="loadingProgress" class="text-sm text-gray-400 mt-2">请稍候</p>
+                </div>
+            </div>
+            <canvas id="threeCanvas"></canvas>
+        </div>
+
+        <!-- 右侧属性面板 -->
+        <aside class="w-72 bg-gray-800 p-4 overflow-y-auto border-l border-gray-700">
+            <h2 class="text-lg font-semibold mb-4 text-blue-300">🔍 构件属性</h2>
+            <div id="propertiesPanel" class="text-sm text-gray-300">
+                <p>点击模型中的构件查看详细属性</p>
+            </div>
+        </aside>
+    </main>
+
+    <!-- 底部状态栏 -->
+    <footer class="bg-gray-800 px-4 py-2 text-sm text-gray-400 border-t border-gray-700">
+        <span id="statusText">就绪</span>
+    </footer>
+
+    <script>
+        // 初始化Three.js场景
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1a2e);
+
+        // 初始化相机
+        const camera = new THREE.PerspectiveCamera(
+            75,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            1000
+        );
+        camera.position.set(10, 10, 10);
+
+        // 初始化渲染器
+        const canvas = document.getElementById('threeCanvas');
+        const renderer = new THREE.WebGLRenderer({
+            canvas: canvas,
+            antialias: true
+        });
+        renderer.setSize(
+            document.getElementById('viewerContainer').clientWidth,
+            document.getElementById('viewerContainer').clientHeight
+        );
+        renderer.shadowMap.enabled = true;
+
+        // 添加轨道控制器
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+
+        // 添加灯光
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(10, 20, 10);
+        directionalLight.castShadow = true;
+        scene.add(directionalLight);
+
+        // 添加网格地面
+        const gridHelper = new THREE.GridHelper(50, 50, 0x444444, 0x222222);
+        scene.add(gridHelper);
+
+        // 全局变量
+        let currentModel = null;
+        let ifcLoader = null;
+        const gltfLoader = new THREE.GLTFLoader();
+
+        // 初始化IFC加载器
+        async function initIfcLoader() {
+            const IfcLoader = window.WebIFCThree.IfcLoader;
+            ifcLoader = new IfcLoader();
+            await ifcLoader.ifcManager.setWasmPath("https://unpkg.com/web-ifc@0.0.46/");
+        }
+
+        // 加载模型
+        async function loadModel(file) {
+            showLoading(true);
+            updateStatus(`正在加载: ${file.name}`);
+
+            // 清除之前的模型
+            if (currentModel) {
+                scene.remove(currentModel);
+                currentModel = null;
+            }
+
+            const fileName = file.name.toLowerCase();
+            const fileReader = new FileReader();
+
+            fileReader.onload = async function(e) {
+                try {
+                    if (fileName.endsWith('.ifc')) {
+                        // 加载IFC模型
+                        if (!ifcLoader) await initIfcLoader();
+                        currentModel = await ifcLoader.parse(e.target.result);
+                    } else if (fileName.endsWith('.gltf') || fileName.endsWith('.glb')) {
+                        // 加载GLTF/GLB模型
+                        const gltf = await new Promise((resolve, reject) => {
+                            gltfLoader.parse(e.target.result, '', resolve, reject);
+                        });
+                        currentModel = gltf.scene;
+                    }
+
+                    if (currentModel) {
+                        scene.add(currentModel);
+                        
+                        // 自动调整相机位置
+                        const box = new THREE.Box3().setFromObject(currentModel);
+                        const center = box.getCenter(new THREE.Vector3());
+                        const size = box.getSize(new THREE.Vector3());
+                        const maxDim = Math.max(size.x, size.y, size.z);
+                        const fov = camera.fov * (Math.PI / 180);
+                        let cameraZ = Math.abs(maxDim / 2 / Math.tan(fov / 2));
+                        cameraZ *= 1.5;
+                        
+                        camera.position.set(center.x + cameraZ, center.y + cameraZ, center.z + cameraZ);
+                        controls.target.copy(center);
+                        controls.update();
+
+                        // 更新模型信息
+                        document.getElementById('modelInfo').innerHTML = `
+                            <p><strong>文件名：</strong>${file.name}</p>
+                            <p><strong>大小：</strong>${(file.size / 1024 / 1024).toFixed(2)} MB</p>
+                            <p><strong>格式：</strong>${fileName.split('.').pop().toUpperCase()}</p>
+                        `;
+
+                        updateStatus(`模型加载成功: ${file.name}`);
+                    }
+                } catch (error) {
+                    console.error('加载模型失败:', error);
+                    updateStatus(`加载失败: ${error.message}`);
+                    alert(`加载模型失败: ${error.message}\n\n请确保文件格式正确且没有损坏`);
+                } finally {
+                    showLoading(false);
+                }
+            };
+
+            fileReader.readAsArrayBuffer(file);
+        }
+
+        // 显示/隐藏加载动画
+        function showLoading(show) {
+            const overlay = document.getElementById('loadingOverlay');
+            overlay.classList.toggle('hidden', !show);
+        }
+
+        // 更新状态栏
+        function updateStatus(text) {
+            document.getElementById('statusText').textContent = text;
+        }
+
+        // 窗口大小调整
+        window.addEventListener('resize', () => {
+            camera.aspect = 
+                document.getElementById('viewerContainer').clientWidth / 
+                document.getElementById('viewerContainer').clientHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(
+                document.getElementById('viewerContainer').clientWidth,
+                document.getElementById('viewerContainer').clientHeight
+            );
+        });
+
+        // 渲染循环
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // 事件监听
+        document.getElementById('fileInput').addEventListener('change', (e) => {
+            if (e.target.files.length > 0) {
+                loadModel(e.target.files[0]);
+            }
+        });
+
+        document.getElementById('resetView').addEventListener('click', () => {
+            if (currentModel) {
+                const box = new THREE.Box3().setFromObject(currentModel);
+                const center = box.getCenter(new THREE.Vector3());
+                const size = box.getSize(new THREE.Vector3());
+                const maxDim = Math.max(size.x, size.y, size.z);
+                const fov = camera.fov * (Math.PI / 180);
+                let cameraZ = Math.abs(maxDim / 2 / Math.tan(fov / 2));
+                cameraZ *= 1.5;
+                
+                camera.position.set(center.x + cameraZ, center.y + cameraZ, center.z + cameraZ);
+                controls.target.copy(center);
+                controls.update();
+            }
+        });
+
+        // 初始化
+        updateStatus('就绪，请上传模型');
+    </script>
+</body>
+</html>
